@@ -1,3 +1,4 @@
+const SERVER_BOOTED_AT = Date.now();
 const fs = require("fs");
 const path = require("path");
 const { randomUUID } = require("crypto");
@@ -31,6 +32,10 @@ const {
   encrypt,
   decrypt,
 } = require("./utils/encryption");
+const {
+  redactSensitiveText,
+  redactSensitiveData,
+} = require("./utils/redact");
 
 console.log(
   JSON.stringify({
@@ -143,9 +148,13 @@ app.use(
 app.use(express.json({ limit: "5mb" }));
 app.use(express.static(path.join(__dirname, "..")));
 
+let firstRequestSeen = false;
+
 app.use((req, res, next) => {
   req.requestId = randomUUID();
-  const startedAt = Date.now();
+  req.startedAt = Date.now();
+  const isFirstRequestAfterBoot = !firstRequestSeen;
+  firstRequestSeen = true;
 
   console.log(
     JSON.stringify({
@@ -155,6 +164,8 @@ app.use((req, res, next) => {
       url: req.originalUrl,
       origin: req.headers.origin || null,
       userAgent: req.headers["user-agent"] || null,
+      bootUptimeMs: req.startedAt - SERVER_BOOTED_AT,
+      isFirstRequestAfterBoot,
     })
   );
 
@@ -166,7 +177,8 @@ app.use((req, res, next) => {
         method: req.method,
         url: req.originalUrl,
         status: res.statusCode,
-        durationMs: Date.now() - startedAt,
+        durationMs: Date.now() - req.startedAt,
+        bootUptimeMs: Date.now() - SERVER_BOOTED_AT,
       })
     );
   });
@@ -180,6 +192,18 @@ function createHttpError(status, message) {
   return error;
 }
 
+function withTimeout(promise, timeoutMs, message) {
+  let timeoutId;
+  const timeout = new Promise((resolve, reject) => {
+    timeoutId = setTimeout(() => {
+      const error = createHttpError(504, message);
+      error.code = "external_call_timeout";
+      reject(error);
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timeoutId));
+}
+
 function escapeHtml(value) {
   return String(value)
     .replace(/&/g, "&amp;")
@@ -190,17 +214,19 @@ function escapeHtml(value) {
 }
 
 function logServerError(error, req, context = "server") {
+  const customKey = req?.customApiKey || null;
+
   console.error(
     JSON.stringify({
       requestId: req?.requestId || null,
       event: "server_error",
       context,
-      message: error.message,
+      message: redactSensitiveText(error.message, customKey),
       status: error.status || 500,
       code: error.code || null,
       provider: error.provider || null,
-      details: error.details || null,
-      stack: error.stack ? String(error.stack).slice(0, 2000) : null,
+      details: redactSensitiveData(error.details || null, customKey),
+      stack: error.stack ? redactSensitiveText(String(error.stack).slice(0, 2000), customKey) : null,
     })
   );
 }
@@ -226,7 +252,11 @@ async function requireAuth(req, res, next) {
       throw createHttpError(401, "Authentication is required. Please sign in first.");
     }
 
-    const decodedToken = await getFirebaseAuth().verifyIdToken(match[1]);
+    const decodedToken = await withTimeout(
+      getFirebaseAuth().verifyIdToken(match[1]),
+      15000,
+      "Firebase sign-in verification timed out. Please retry."
+    );
     req.user = {
       uid: decodedToken.uid,
       email: decodedToken.email || "",
@@ -257,18 +287,92 @@ async function attachOptionalUser(req, res, next) {
     return;
   }
 
+  const authStartedAt = Date.now();
+  console.log(JSON.stringify({ requestId: req.requestId, event: "byok_auth_verify_started" }));
   try {
-    const decodedToken = await getFirebaseAuth().verifyIdToken(match[1]);
+    const decodedToken = await withTimeout(
+      getFirebaseAuth().verifyIdToken(match[1]),
+      15000,
+      "Firebase sign-in verification timed out. Please retry."
+    );
     req.user = {
       uid: decodedToken.uid,
       email: decodedToken.email || "",
     };
+    console.log(JSON.stringify({ requestId: req.requestId, event: "byok_auth_verify_finished", durationMs: Date.now() - authStartedAt, ok: true }));
   } catch (error) {
+    console.log(JSON.stringify({ requestId: req.requestId, event: "byok_auth_verify_finished", durationMs: Date.now() - authStartedAt, ok: false, status: error.status || null, error: redactSensitiveText(error.message, match[1]) }));
     logServerError(error, req, "optional-auth");
+    if (error.code === "external_call_timeout") {
+      next(error);
+      return;
+    }
     req.user = null;
   }
 
   next();
+}
+
+function normalizeText(text) {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+// Mirrors pdf-parse's default pagerender so extracted text is unchanged while
+// we also record which pages contained no extractable text.
+async function renderPdfPage(pageData) {
+  const textContent = await pageData.getTextContent({
+    normalizeWhitespace: false,
+    disableCombineTextItems: false,
+  });
+
+  let lastY;
+  let text = "";
+
+  for (const item of textContent.items) {
+    if (lastY === item.transform[5] || !lastY) {
+      text += item.str;
+    } else {
+      text += `\n${item.str}`;
+    }
+    lastY = item.transform[5];
+  }
+
+  return text;
+}
+
+async function extractPdfWithPageInfo(buffer) {
+  const pageTexts = [];
+  const pagerender = async (pageData) => {
+    let pageText = "";
+    try {
+      pageText = await renderPdfPage(pageData);
+    } catch {
+      pageText = "";
+    }
+    pageTexts.push(normalizeText(pageText));
+    return pageText;
+  };
+
+  const { text, numpages } = await pdfParse(buffer, { pagerender });
+  const skippedPages = pageTexts
+    .map((pageText, index) => (pageText ? null : index + 1))
+    .filter((pageNumber) => pageNumber !== null);
+
+  return {
+    text: text.trim(),
+    skippedPages,
+    totalPages: numpages,
+  };
+}
+
+function formatSkippedPagesWarning(fileName, skippedPages) {
+  if (!Array.isArray(skippedPages) || !skippedPages.length) {
+    return null;
+  }
+
+  const pageLabel = skippedPages.length === 1 ? "page" : "pages";
+  const verb = skippedPages.length === 1 ? "was" : "were";
+  return `${fileName}: ${pageLabel} ${skippedPages.join(", ")} had no extractable text and ${verb} not included (OCR is not available yet).`;
 }
 
 async function extractTextFromFile(file) {
@@ -279,12 +383,15 @@ async function extractTextFromFile(file) {
   const extension = path.extname(file.originalname || "").toLowerCase();
 
   if (file.mimetype === "text/plain" || extension === ".txt") {
-    return file.buffer.toString("utf-8").trim();
+    return {
+      text: file.buffer.toString("utf-8").trim(),
+      skippedPages: [],
+      totalPages: null,
+    };
   }
 
   if (file.mimetype === "application/pdf" || extension === ".pdf") {
-    const { text } = await pdfParse(file.buffer);
-    return text.trim();
+    return extractPdfWithPageInfo(file.buffer);
   }
 
   if (
@@ -293,14 +400,14 @@ async function extractTextFromFile(file) {
     extension === ".docx"
   ) {
     const { value } = await mammoth.extractRawText({ buffer: file.buffer });
-    return value.trim();
+    return {
+      text: value.trim(),
+      skippedPages: [],
+      totalPages: null,
+    };
   }
 
   throw createHttpError(400, "Unsupported file type.");
-}
-
-function normalizeText(text) {
-  return text.replace(/\s+/g, " ").trim();
 }
 
 function buildFileLog(files = []) {
@@ -311,20 +418,39 @@ function buildFileLog(files = []) {
   }));
 }
 
-async function extractTextFromFiles(files) {
+async function extractTextFromFiles(files, requestId = null) {
   if (!Array.isArray(files) || !files.length) {
     throw createHttpError(400, "Please upload at least one document before summarizing.");
   }
 
+  const startedAt = Date.now();
   const fileResults = [];
 
   for (const file of files) {
-    const extractedText = normalizeText(await extractTextFromFile(file));
+    const fileStartedAt = Date.now();
+    const extracted = await extractTextFromFile(file);
+    const extractedText = normalizeText(extracted.text);
+    const skippedPages = Array.isArray(extracted.skippedPages) ? extracted.skippedPages : [];
+
+    console.log(
+      JSON.stringify({
+        requestId,
+        event: "extraction_file_done",
+        fileName: file.originalname,
+        extension: path.extname(file.originalname || "").toLowerCase(),
+        sizeBytes: file.size,
+        durationMs: Date.now() - fileStartedAt,
+        characterCount: extractedText.length,
+        totalPages: extracted.totalPages || null,
+        skippedPages,
+      })
+    );
 
     if (extractedText) {
       fileResults.push({
         fileName: file.originalname,
         extractedText,
+        skippedPages,
       });
     }
   }
@@ -333,6 +459,22 @@ async function extractTextFromFiles(files) {
     throw createHttpError(400, "The uploaded document does not contain readable text.");
   }
 
+  const warnings = fileResults
+    .map((file) => formatSkippedPagesWarning(file.fileName, file.skippedPages))
+    .filter(Boolean);
+
+  const durationMs = Date.now() - startedAt;
+  console.log(
+    JSON.stringify({
+      requestId,
+      event: "extraction_total_ms",
+      durationMs,
+      fileCount: files.length,
+      characterCount: fileResults.reduce((total, file) => total + file.extractedText.length, 0),
+      warnings,
+    })
+  );
+
   return {
     fileName: fileResults.length === 1 ? fileResults[0].fileName : `${fileResults.length} files`,
     fileNames: fileResults.map((file) => file.fileName),
@@ -340,8 +482,10 @@ async function extractTextFromFiles(files) {
       fileName: file.fileName,
       characterCount: file.extractedText.length,
       extractedText: file.extractedText,
+      skippedPages: file.skippedPages,
     })),
     characterCount: fileResults.reduce((total, file) => total + file.extractedText.length, 0),
+    warnings,
   };
 }
 
@@ -509,27 +653,25 @@ app.get("/api/history", requireAuth, async (req, res, next) => {
 });
 
 async function validateGeminiApiKey(apiKey, requestId) {
+  const validationStartedAt = Date.now();
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
   try {
     const url = "https://generativelanguage.googleapis.com/v1beta/models";
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
-
-    let response;
-    try {
-      response = await fetch(url, {
-        method: "GET",
-        headers: {
-          "x-goog-api-key": apiKey,
-        },
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timeoutId);
-    }
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "x-goog-api-key": apiKey,
+      },
+      signal: controller.signal,
+    });
+    console.log(JSON.stringify({ requestId, event: "byok_gemini_headers_received", durationMs: Date.now() - validationStartedAt, status: response.status }));
 
     if (!response.ok) {
+      const bodyStartedAt = Date.now();
       const errorText = await response.text();
+      console.log(JSON.stringify({ requestId, event: "byok_gemini_error_body_read", durationMs: Date.now() - bodyStartedAt, status: response.status }));
       let errorBody = null;
 
       try {
@@ -545,11 +687,11 @@ async function validateGeminiApiKey(apiKey, requestId) {
         statusText: response.statusText,
         errorCode: errorBody?.error?.status || null,
         errorMessage: errorBody?.error?.message
-          ? String(errorBody.error.message).slice(0, 300)
+          ? redactSensitiveText(String(errorBody.error.message).slice(0, 300), apiKey)
           : null,
         errorReason: errorBody?.error?.details?.[0]?.reason || null,
         errorDetailMessage: errorBody?.error?.details?.[0]?.message
-          ? String(errorBody.error.details[0].message).slice(0, 300)
+          ? redactSensitiveText(String(errorBody.error.details[0].message).slice(0, 300), apiKey)
           : null,
       };
 
@@ -564,6 +706,7 @@ async function validateGeminiApiKey(apiKey, requestId) {
       };
     }
 
+    console.log(JSON.stringify({ requestId, event: "byok_gemini_validation_finished", durationMs: Date.now() - validationStartedAt, status: response.status, ok: true }));
     return { valid: true };
   } catch (error) {
     if (error.name === "AbortError") {
@@ -571,6 +714,8 @@ async function validateGeminiApiKey(apiKey, requestId) {
         JSON.stringify({
           requestId,
           event: "gemini_key_validation_timeout",
+          durationMs: Date.now() - validationStartedAt,
+          timeoutMs: 15000,
         })
       );
       return { valid: false, status: 0, errorCode: "timeout", errorMessage: null };
@@ -580,10 +725,13 @@ async function validateGeminiApiKey(apiKey, requestId) {
       JSON.stringify({
         requestId,
         event: "gemini_key_validation_error",
-        error: error.message,
+        durationMs: Date.now() - validationStartedAt,
+        error: redactSensitiveText(error.message, apiKey),
       })
     );
     return { valid: false, status: 0, errorCode: "network_error", errorMessage: null };
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -680,7 +828,7 @@ app.post("/api/settings/gemini-key", attachOptionalUser, async (req, res, next) 
         errorCode: validation.errorCode || null,
         errorReason: validation.errorReason || null,
         errorMessage: validation.errorMessage
-          ? String(validation.errorMessage).slice(0, 300)
+          ? redactSensitiveText(String(validation.errorMessage).slice(0, 300), normalizedKey)
           : null,
       })
     );
@@ -695,32 +843,43 @@ app.post("/api/settings/gemini-key", attachOptionalUser, async (req, res, next) 
     // frontend stores it in sessionStorage.
     if (req.user) {
       let encryptedKey;
+      const encryptionStartedAt = Date.now();
       try {
         encryptedKey = encrypt(normalizedKey);
+        console.log(JSON.stringify({ requestId: req.requestId, event: "byok_encryption_finished", durationMs: Date.now() - encryptionStartedAt, ok: true }));
       } catch (encryptionError) {
         console.error(
           JSON.stringify({
             requestId: req.requestId,
             event: "byok_encryption_failed",
-            error: encryptionError.message,
+            durationMs: Date.now() - encryptionStartedAt,
+            error: redactSensitiveText(encryptionError.message, normalizedKey),
           })
         );
         throw createHttpError(500, "Server encryption configuration is incomplete. Please contact the administrator.");
       }
 
       const db = getFirebaseDb();
-      
-      await db
-        .collection("users")
-        .doc(req.user.uid)
-        .set(
-          {
-            geminiApiKey: encryptedKey,
-            geminiProvider: "gemini",
-            updatedAt: new Date(),
-          },
-          { merge: true }
+      const firestoreStartedAt = Date.now();
+      console.log(JSON.stringify({ requestId: req.requestId, event: "byok_firestore_write_started" }));
+      try {
+        await withTimeout(
+          db.collection("users").doc(req.user.uid).set(
+            {
+              geminiApiKey: encryptedKey,
+              geminiProvider: "gemini",
+              updatedAt: new Date(),
+            },
+            { merge: true }
+          ),
+          15000,
+          "Saving your Gemini key to Firebase timed out. Please retry."
         );
+      } catch (error) {
+        console.error(JSON.stringify({ requestId: req.requestId, event: "byok_firestore_write_finished", durationMs: Date.now() - firestoreStartedAt, ok: false, status: error.status || null, error: redactSensitiveText(error.message, normalizedKey) }));
+        throw error;
+      }
+      console.log(JSON.stringify({ requestId: req.requestId, event: "byok_firestore_write_finished", durationMs: Date.now() - firestoreStartedAt, ok: true }));
 
       console.log(
         JSON.stringify({
@@ -819,7 +978,7 @@ app.post("/api/upload", attachOptionalUser, upload.array("document", MAX_FILES),
         files: buildFileLog(req.files),
       })
     );
-    const uploadResult = await extractTextFromFiles(req.files);
+    const uploadResult = await extractTextFromFiles(req.files, req.requestId);
     console.log(
       JSON.stringify({
         requestId: req.requestId,
@@ -827,6 +986,8 @@ app.post("/api/upload", attachOptionalUser, upload.array("document", MAX_FILES),
         fileName: uploadResult.fileName,
         fileCount: uploadResult.fileNames.length,
         characterCount: uploadResult.characterCount,
+        warnings: uploadResult.warnings,
+        durationMs: Date.now() - req.startedAt,
       })
     );
     res.json(uploadResult);
@@ -837,6 +998,7 @@ app.post("/api/upload", attachOptionalUser, upload.array("document", MAX_FILES),
 
 app.post("/api/summarize", attachOptionalUser, async (req, res, next) => {
   try {
+    const summarizeStartedAt = Date.now();
     const {
       text,
       fileName = DEFAULT_FILE_PLACEHOLDER,
@@ -859,7 +1021,16 @@ app.post("/api/summarize", attachOptionalUser, async (req, res, next) => {
       (target) => typeof target?.extractedText === "string" && target.extractedText.trim()
     ).length;
 
+    const byokLookupStartedAt = Date.now();
     const storedUserKey = req.user ? await getUserGeminiApiKey(req.user.uid) : null;
+    console.log(
+      JSON.stringify({
+        requestId: req.requestId,
+        event: "byok_lookup_timing",
+        durationMs: Date.now() - byokLookupStartedAt,
+        found: Boolean(storedUserKey),
+      })
+    );
     // Unauthenticated guests may supply their own Gemini key in the request
     // body (stored in sessionStorage on the client after validation).
     const clientSuppliedKey = !storedUserKey && req.body?.apiKey
@@ -910,11 +1081,16 @@ app.post("/api/summarize", attachOptionalUser, async (req, res, next) => {
         usingByok,
       })
     );
+    req.customApiKey = usingByok ? userKey : null;
+    const targetKey = usingByok ? userKey : null;
     const results = [];
 
     for (const target of summaryTargets) {
+      const targetStartedAt = Date.now();
       const targetFileName = target?.fileName || DEFAULT_FILE_PLACEHOLDER;
       const targetText = typeof target?.extractedText === "string" ? target.extractedText : "";
+      const skippedPages = Array.isArray(target?.skippedPages) ? target.skippedPages : [];
+      const extractionWarning = formatSkippedPagesWarning(targetFileName, skippedPages);
 
       if (!targetText) {
         results.push({
@@ -936,7 +1112,7 @@ app.post("/api/summarize", attachOptionalUser, async (req, res, next) => {
           // Only a genuine user BYOK key is passed as customApiKey. The
           // application key is resolved inside the provider chain so the
           // default path keeps its multi-provider fallback behavior.
-          usingByok ? userKey : null
+          targetKey
         );
         const historyItem = req.user
           ? await saveSummaryToHistory({
@@ -947,20 +1123,41 @@ app.post("/api/summarize", attachOptionalUser, async (req, res, next) => {
             })
           : null;
 
+        console.log(
+          JSON.stringify({
+            requestId: req.requestId,
+            event: "summarize_file_timing",
+            fileName: targetFileName,
+            durationMs: Date.now() - targetStartedAt,
+            status: "success",
+          })
+        );
+
         results.push({
           fileName: targetFileName,
           summaryType: normalizedSummaryType,
           summary,
           status: "success",
           historyItem,
+          ...(skippedPages.length ? { skippedPages, extractionWarning } : {}),
         });
       } catch (error) {
         logServerError(error, req, `summarize_file:${targetFileName}`);
+        console.log(
+          JSON.stringify({
+            requestId: req.requestId,
+            event: "summarize_file_timing",
+            fileName: targetFileName,
+            durationMs: Date.now() - targetStartedAt,
+            status: "error",
+          })
+        );
         results.push({
           fileName: targetFileName,
           summaryType: normalizedSummaryType,
           status: "error",
-          error: error.message || "This file could not be summarized.",
+          error: redactSensitiveText(error.message || "This file could not be summarized.", req.customApiKey),
+          ...(skippedPages.length ? { skippedPages, extractionWarning } : {}),
         });
       }
     }
@@ -972,6 +1169,8 @@ app.post("/api/summarize", attachOptionalUser, async (req, res, next) => {
         fileCount: results.length,
         successCount: results.filter((result) => result.status === "success").length,
         errorCount: results.filter((result) => result.status === "error").length,
+        durationMs: Date.now() - summarizeStartedAt,
+        totalDurationMs: Date.now() - req.startedAt,
         usingByok,
       })
     );
@@ -1023,12 +1222,15 @@ app.use((error, req, res, next) => {
   logServerError(error, req);
 
   const status = error.status || 500;
-  const message = error.message || "Something went wrong while processing your request.";
+  const message = redactSensitiveText(
+    error.message || "Something went wrong while processing your request.",
+    req?.customApiKey || null
+  );
 
   res.status(status).json({
     error: message,
     requestId: req?.requestId || null,
-    details: error.details || null,
+    details: redactSensitiveData(error.details || null, req?.customApiKey || null),
   });
 });
 

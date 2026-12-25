@@ -66,6 +66,21 @@ document.addEventListener("DOMContentLoaded", () => {
   console.log("App initialized");
   console.log("Resolved API base URL", API_BASE_URL);
 
+  const navigationEntry = performance.getEntriesByType("navigation")[0];
+  if (navigationEntry) {
+    console.log(
+      "browser_page_load",
+      JSON.stringify({
+        domContentLoadedMs: Math.round(navigationEntry.domContentLoadedEventEnd),
+        loadEventMs: Math.round(navigationEntry.loadEventEnd),
+        responseEndMs: Math.round(navigationEntry.responseEnd),
+        transferSize: navigationEntry.transferSize || null,
+      })
+    );
+  }
+
+  let firstSummaryFlowSeen = false;
+
   const elements = {
     authBackdrop: document.getElementById("authBackdrop"),
     authCancelButton: document.getElementById("authCancelButton"),
@@ -105,6 +120,7 @@ document.addEventListener("DOMContentLoaded", () => {
     loginTab: document.getElementById("loginTab"),
     logoutButton: document.getElementById("logoutButton"),
     messageBox: document.getElementById("messageBox"),
+    extractionNotice: document.getElementById("extractionNotice"),
     profileDropdown: document.getElementById("profileDropdown"),
     profileEmail: document.getElementById("profileEmail"),
     profileName: document.getElementById("profileName"),
@@ -434,6 +450,7 @@ document.addEventListener("DOMContentLoaded", () => {
     // verdict decides connected/not connected.
 
     try {
+      const requestStartedAt = performance.now();
       if (elements.byokStatus) {
         elements.byokStatus.textContent = "Connecting...";
         elements.byokStatus.classList.remove("connected");
@@ -443,16 +460,30 @@ document.addEventListener("DOMContentLoaded", () => {
         elements.connectGeminiKey.textContent = "Connecting...";
       }
 
+      const tokenStartedAt = performance.now();
       const headers = await getOptionalAuthHeaders();
-      const response = await fetch(`${API_BASE_URL}/api/settings/gemini-key`, {
-        method: "POST",
-        headers: {
-          ...headers,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ apiKey }),
-      });
-      const result = await parseApiResponse(response);
+      console.info("byok_browser_auth_token", JSON.stringify({ durationMs: Math.round(performance.now() - tokenStartedAt), signedIn: Boolean(state.currentUser) }));
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      console.info("byok_browser_request_started", JSON.stringify({ method: "POST", path: "/api/settings/gemini-key" }));
+      let response;
+      let result;
+      try {
+        response = await fetch(`${API_BASE_URL}/api/settings/gemini-key`, {
+          method: "POST",
+          headers: {
+            ...headers,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ apiKey }),
+          signal: controller.signal,
+        });
+        console.info("byok_browser_response_received", JSON.stringify({ status: response.status, durationMs: Math.round(performance.now() - requestStartedAt) }));
+        result = await parseApiResponse(response);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+      console.info("byok_browser_request_finished", JSON.stringify({ status: result.status, durationMs: Math.round(performance.now() - requestStartedAt), ok: result.ok }));
 
       if (result.ok && result.data) {
         // For unauthenticated users, store the key in sessionStorage so
@@ -920,6 +951,22 @@ document.addEventListener("DOMContentLoaded", () => {
     if (variant) {
       elements.messageBox.classList.add(`is-${variant}`);
     }
+  }
+
+  function setExtractionNotice(warnings = []) {
+    if (!elements.extractionNotice) {
+      return;
+    }
+
+    const notices = Array.isArray(warnings) ? warnings.filter(Boolean) : [];
+    if (!notices.length) {
+      elements.extractionNotice.textContent = "";
+      elements.extractionNotice.hidden = true;
+      return;
+    }
+
+    elements.extractionNotice.textContent = notices.join(" ");
+    elements.extractionNotice.hidden = false;
   }
 
   function escapeHtml(value) {
@@ -1398,11 +1445,24 @@ document.addEventListener("DOMContentLoaded", () => {
     );
   }
 
+  function redactBrowserLogText(text) {
+    if (typeof text !== "string" || !text) {
+      return text;
+    }
+
+    return text
+      .replace(/AIza[0-9A-Za-z_-]{8,}/g, "[REDACTED]")
+      .replace(/gsk_[0-9A-Za-z_-]{8,}/g, "[REDACTED]")
+      .replace(/xai-[0-9A-Za-z_-]{8,}/g, "[REDACTED]")
+      .replace(/\*{4,}[0-9A-Za-z_-]{2,}/g, "[REDACTED]")
+      .replace(/(api[_-]?key|authorization|token)\s*[:=]\s*["']?[^\s"',;}]{6,}/gi, "$1=[REDACTED]");
+  }
+
   async function parseApiResponse(response) {
     const rawText = await response.text();
     const contentType = response.headers.get("content-type") || "";
     const looksLikeJson = contentType.includes("application/json");
-    const responsePreview = rawText ? rawText.slice(0, 600) : "";
+    const responsePreview = redactBrowserLogText(rawText ? rawText.slice(0, 600) : "");
 
     console.log("API response received", {
       url: response.url,
@@ -1446,15 +1506,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function logApiFailure(context, result, error) {
     if (error) {
-      console.error(`[${context}] Request failed before a response was received:`, error);
+      console.error(`${context} request failed: ${JSON.stringify({ name: error.name || null, message: redactBrowserLogText(error.message || String(error)), code: error.code || null })}`);
       return;
     }
 
-    console.error(`[${context}] Request failed:`, {
+    console.error(`${context} request failed: ${JSON.stringify({
       status: result?.status ?? null,
       requestId: result?.data?.requestId || null,
-      serverError: result?.data?.error || null,
-    });
+      serverError: redactBrowserLogText(result?.data?.error || "No error message returned."),
+    })}`);
   }
 
   function getFetchFailureMessage(error) {
@@ -1462,6 +1522,10 @@ document.addEventListener("DOMContentLoaded", () => {
     // blocked/CORS requests. Show something actionable; details stay in console.
     if (error instanceof TypeError) {
       return "Could not reach the server. Check your internet connection and try again.";
+    }
+
+    if (error?.name === "AbortError" || error?.name === "TimeoutError") {
+      return "The request timed out after 15 seconds. Please retry.";
     }
 
     return error?.message || "";
@@ -1499,10 +1563,23 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     try {
-      const token = await state.currentUser.getIdToken();
+      let timeoutId;
+      const token = await Promise.race([
+        state.currentUser.getIdToken(),
+        new Promise((resolve, reject) => {
+          timeoutId = setTimeout(() => {
+            const error = new Error("Firebase sign-in token request timed out after 15 seconds.");
+            error.name = "TimeoutError";
+            reject(error);
+          }, 15000);
+        }),
+      ]).finally(() => clearTimeout(timeoutId));
       return { Authorization: `Bearer ${token}` };
     } catch (error) {
       console.warn("Could not get Firebase ID token. Continuing as guest.", error);
+      if (error?.name === "TimeoutError") {
+        throw error;
+      }
       return {};
     }
   }
@@ -2435,6 +2512,13 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    const flowStartedAt = performance.now();
+    const isFirstSummaryFlow = !firstSummaryFlowSeen;
+    firstSummaryFlowSeen = true;
+    let authTokenMs = null;
+    let uploadMs = null;
+    let summarizeMs = null;
+
     try {
       setLoadingState(true);
       showLoadingState();
@@ -2442,10 +2526,13 @@ document.addEventListener("DOMContentLoaded", () => {
         elements.resultPanel.hidden = false;
       }
       state.selectedHistoryId = null;
+      setExtractionNotice([]);
       setStatus("Summarizing...", "summarizing");
       setMessage("Uploading and extracting text from your selected files...", "loading");
 
+      const authStartedAt = performance.now();
       const authHeaders = await getOptionalAuthHeaders();
+      authTokenMs = Math.round(performance.now() - authStartedAt);
       const formData = new FormData();
       files.forEach((file) => {
         formData.append("document", file);
@@ -2460,12 +2547,14 @@ document.addEventListener("DOMContentLoaded", () => {
         })
       );
 
+      const uploadStartedAt = performance.now();
       const uploadResponse = await fetch(`${API_BASE_URL}/api/upload`, {
         method: "POST",
         headers: authHeaders,
         body: formData,
       });
       const uploadResult = await parseApiResponse(uploadResponse);
+      uploadMs = Math.round(performance.now() - uploadStartedAt);
 
       if (!uploadResult.ok || !uploadResult.data) {
         const err = new Error(getApiErrorMessage(uploadResult, "We could not process those files."));
@@ -2473,6 +2562,7 @@ document.addEventListener("DOMContentLoaded", () => {
         throw err;
       }
 
+      setExtractionNotice(uploadResult.data.warnings);
       setStatus("Summarizing...", "summarizing");
       setMessage("Files processed successfully. Generating your summary now...", "loading");
 
@@ -2505,6 +2595,7 @@ document.addEventListener("DOMContentLoaded", () => {
         })
       );
 
+      const summarizeStartedAt = performance.now();
       const summaryResponse = await fetch(`${API_BASE_URL}/api/summarize`, {
         method: "POST",
         headers: {
@@ -2514,6 +2605,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: JSON.stringify(requestBody),
       });
       const summaryResult = await parseApiResponse(summaryResponse);
+      summarizeMs = Math.round(performance.now() - summarizeStartedAt);
 
       if (!summaryResult.ok || !summaryResult.data) {
         const err = new Error(getApiErrorMessage(summaryResult, "The summary request failed."));
@@ -2559,6 +2651,19 @@ document.addEventListener("DOMContentLoaded", () => {
       );
       setMessage(error.message || "An unexpected error occurred.", "error");
     } finally {
+      console.log(
+        "browser_summary_timing",
+        JSON.stringify({
+          isFirstSummaryFlow,
+          totalMs: Math.round(performance.now() - flowStartedAt),
+          authTokenMs,
+          uploadMs,
+          summarizeMs,
+          fileCount: files.length,
+          totalBytes: files.reduce((sum, file) => sum + file.size, 0),
+          ok: Boolean(uploadMs != null && summarizeMs != null),
+        })
+      );
       setLoadingState(false);
     }
   });

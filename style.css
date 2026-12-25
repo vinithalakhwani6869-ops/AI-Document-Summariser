@@ -1208,6 +1208,14 @@ input[type="file"] {
   color: var(--error);
 }
 
+.message-box.is-warning {
+  color: var(--warning);
+}
+
+.extraction-notice:not([hidden]) {
+  margin-top: 10px;
+}
+
 .summary-card {
   margin-top: 0;
   padding: 24px;

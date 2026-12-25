@@ -1,34 +1,30 @@
 const geminiProvider = require("../providers/gemini");
 const cohereProvider = require("../providers/cohere");
-const huggingFaceProvider = require("../providers/huggingface");
+const { redactSensitiveText } = require("../utils/redact");
+const { estimateTokenCount, canHandlePrompt } = require("../utils/tokenBudget");
 
-const MAX_SUMMARY_INPUT_LENGTH = 5000;
 const DEFAULT_SUMMARY_ERROR =
   "Summarization service is temporarily unavailable. Please try again in a few seconds.";
 const SUMMARY_TYPE_CONFIG = {
   short: {
     label: "Short",
-    cohereInstruction:
+    instruction:
       "Create a short executive summary in one compact paragraph with 3 to 4 sentences.",
-    huggingFacePrefix:
-      "Create a short executive summary in one compact paragraph with 3 to 4 sentences.\n\n",
   },
   detailed: {
     label: "Detailed",
-    cohereInstruction:
+    instruction:
       "Create a detailed summary with a short overview paragraph followed by several explanatory paragraphs covering the main ideas clearly.",
-    huggingFacePrefix:
-      "Create a detailed summary with a short overview paragraph followed by several explanatory paragraphs covering the main ideas clearly.\n\n",
   },
   bullets: {
     label: "Bullet Points",
-    cohereInstruction:
+    instruction:
       "Create a concise summary using bullet points only. Start with a brief one-line overview, then add clear bullet points for the key takeaways.",
-    huggingFacePrefix:
-      "Create a concise summary using bullet points only. Start with a brief one-line overview, then add clear bullet points for the key takeaways.\n\n",
   },
 };
-const PROVIDERS = [geminiProvider, cohereProvider, huggingFaceProvider];
+// Hugging Face is intentionally excluded: its English-only summarization model
+// has a small input limit and cannot process whole documents.
+const PROVIDERS = [geminiProvider, cohereProvider];
 
 function createHttpError(status, message) {
   const error = new Error(message);
@@ -38,14 +34,6 @@ function createHttpError(status, message) {
 
 function normalizeText(text) {
   return text.replace(/\s+/g, " ").trim();
-}
-
-function truncateTextForSummarization(text) {
-  if (text.length <= MAX_SUMMARY_INPUT_LENGTH) {
-    return text;
-  }
-
-  return `${text.slice(0, MAX_SUMMARY_INPUT_LENGTH)}...`;
 }
 
 function getSummaryTypeConfig(summaryType) {
@@ -71,6 +59,10 @@ function buildUserFacingSummaryError(failureEvents = [], usingCustomKey = false)
 
   if (codes.includes("missing_api_key") || reasons.some((reason) => reason.includes("api key is missing"))) {
     return "Missing API configuration.";
+  }
+
+  if (codes.includes("output_truncated") || reasons.some((reason) => reason.includes("output token limit"))) {
+    return "The summary hit the output length limit before it was complete. Try a shorter summary style or split the document.";
   }
 
   // BYOK failures must read as failures of the user's own key, not of the app.
@@ -160,7 +152,7 @@ function buildUserFacingSummaryError(failureEvents = [], usingCustomKey = false)
   return DEFAULT_SUMMARY_ERROR;
 }
 
-function buildSummaryPrompt(fileName, excerpt, summaryType, language = "English") {
+function buildSummaryPrompt(fileName, documentText, summaryType, language = "English") {
   const typeConfig = getSummaryTypeConfig(summaryType);
   const isEnglish = !language || String(language).trim().toLowerCase() === "english";
 
@@ -171,36 +163,40 @@ function buildSummaryPrompt(fileName, excerpt, summaryType, language = "English"
   return {
     system:
       "You summarize documents for a professional web app. Keep the output polished, readable, and useful.",
-    user: `File name: ${fileName}\nSummary type: ${typeConfig.label}\nLanguage: ${language}\nInstructions: ${typeConfig.cohereInstruction}\n${languageInstruction}\n\nDocument text:\n${excerpt}`,
-    huggingFaceInput: `${typeConfig.huggingFacePrefix}File name: ${fileName}\nLanguage: ${language}\n${languageInstruction}\nDocument text:\n${excerpt}`,
+    user: `File name: ${fileName}\nSummary type: ${typeConfig.label}\nLanguage: ${language}\nInstructions: ${typeConfig.instruction}\n${languageInstruction}\n\nDocument text:\n${documentText}`,
   };
 }
 
-function logProviderFailure({ requestId, provider, summaryType, excerptLength, error }) {
+function logProviderFailure({ requestId, provider, summaryType, inputLength, error, durationMs, customApiKey = null }) {
   console.warn(
     JSON.stringify({
       requestId,
       event: "provider_failed",
       provider,
       summaryType,
-      excerptLength,
-      reason: error?.message || "Unknown error",
+      inputLength,
+      durationMs,
+      reason: redactSensitiveText(error?.message || "Unknown error", customApiKey),
       status: error?.status || 500,
       code: error?.code || null,
-      stack: error?.stack ? String(error.stack).slice(0, 1200) : null,
+      stack: error?.stack ? redactSensitiveText(String(error.stack).slice(0, 1200), customApiKey) : null,
     })
   );
 }
 
 async function summarizeDocument(text, fileName, summaryType, requestId, language = "English", customApiKey = null) {
+  const startedAt = Date.now();
   const normalizedText = normalizeText(text);
 
   if (!normalizedText) {
     throw createHttpError(400, "The uploaded document does not contain readable text.");
   }
 
-  const excerpt = truncateTextForSummarization(normalizedText);
-  const prompt = buildSummaryPrompt(fileName, excerpt, summaryType, language);
+  // Every provider receives the entire extracted document in one request.
+  // There is no character truncation anywhere in this path.
+  const documentText = normalizedText;
+  const prompt = buildSummaryPrompt(fileName, documentText, summaryType, language);
+  const estimatedInputTokens = estimateTokenCount(`${prompt.system}\n\n${prompt.user}`);
 
   const failureEvents = [];
   let lastError = null;
@@ -209,6 +205,20 @@ async function summarizeDocument(text, fileName, summaryType, requestId, languag
   // one actually used. Never silently fall back to app-configured providers,
   // otherwise the user thinks their quota is being used while it is not.
   const activeProviders = customApiKey ? [geminiProvider] : PROVIDERS;
+  const providerEligibility = activeProviders.map((provider) => {
+    const maxOutputTokens =
+      typeof provider.getMaxOutputTokens === "function"
+        ? provider.getMaxOutputTokens(summaryType, language)
+        : 0;
+    return {
+      provider,
+      maxOutputTokens,
+      canHandle: canHandlePrompt(provider, prompt, { maxOutputTokens }),
+    };
+  });
+  const eligibleProviders = providerEligibility
+    .filter((entry) => entry.canHandle)
+    .map((entry) => entry.provider);
 
   console.log(
     JSON.stringify({
@@ -217,17 +227,42 @@ async function summarizeDocument(text, fileName, summaryType, requestId, languag
       fileName,
       summaryType,
       language,
-      inputLength: normalizedText.length,
-      truncatedLength: excerpt.length,
+      inputLength: documentText.length,
+      estimatedInputTokens,
       providerOrder: activeProviders.map((provider) => provider.name),
+      eligibleProviders: eligibleProviders.map((provider) => provider.name),
       usingCustomKey: Boolean(customApiKey),
     })
   );
 
-  for (const provider of activeProviders) {
+  if (!eligibleProviders.length) {
+    const userMessage =
+      "This document is too long to summarize in full with the available AI models. Please split it into smaller files; no text will be truncated.";
+    console.error(
+      JSON.stringify({
+        requestId,
+        event: "document_too_large",
+        inputLength: documentText.length,
+        estimatedInputTokens,
+        providerBudgets: providerEligibility.map((entry) => ({
+          provider: entry.provider.name,
+          ...entry.provider.getTokenBudget(),
+        })),
+        durationMs: Date.now() - startedAt,
+        userMessage,
+      })
+    );
+    const error = createHttpError(413, userMessage);
+    error.details = { userMessage, estimatedInputTokens };
+    throw error;
+  }
+
+  for (const provider of eligibleProviders) {
+    const providerStartedAt = Date.now();
+
     try {
       const summary = await provider.summarize({
-        excerpt,
+        documentText,
         fileName,
         prompt,
         requestId,
@@ -236,6 +271,20 @@ async function summarizeDocument(text, fileName, summaryType, requestId, languag
         customApiKey,
       });
 
+      const providerDurationMs = Date.now() - providerStartedAt;
+
+      console.log(
+        JSON.stringify({
+          requestId,
+          event: "provider_timing",
+          provider: provider.name,
+          durationMs: providerDurationMs,
+          ok: true,
+          status: 200,
+          inputLengthChars: documentText.length,
+        })
+      );
+
       console.log(
         JSON.stringify({
           requestId,
@@ -243,7 +292,8 @@ async function summarizeDocument(text, fileName, summaryType, requestId, languag
           provider: provider.name,
           summaryType,
           language,
-          inputLengthChars: excerpt.length,
+          durationMs: Date.now() - startedAt,
+          inputLengthChars: documentText.length,
           outputLengthChars: summary.length,
           languageIsEnglish: !language || String(language).trim().toLowerCase() === "english",
         })
@@ -251,20 +301,35 @@ async function summarizeDocument(text, fileName, summaryType, requestId, languag
 
       return summary;
     } catch (error) {
+      const providerDurationMs = Date.now() - providerStartedAt;
       lastError = error;
       failureEvents.push({
         provider: provider.name,
         status: error?.status || 500,
         code: error?.code || null,
-        reason: error?.message || "Unknown error",
+        reason: redactSensitiveText(error?.message || "Unknown error", customApiKey),
       });
+
+      console.log(
+        JSON.stringify({
+          requestId,
+          event: "provider_timing",
+          provider: provider.name,
+          durationMs: providerDurationMs,
+          ok: false,
+          status: error?.status || 500,
+          code: error?.code || null,
+        })
+      );
 
       logProviderFailure({
         requestId,
         provider: provider.name,
         summaryType,
-        excerptLength: typeof excerpt === "string" ? excerpt.length : null,
+        inputLength: documentText.length,
+        durationMs: providerDurationMs,
         error,
+        customApiKey,
       });
     }
   }
@@ -275,9 +340,10 @@ async function summarizeDocument(text, fileName, summaryType, requestId, languag
       event: "summarization_failed",
       summaryType,
       language,
-      excerptLength: excerpt.length,
+      inputLength: documentText.length,
+      durationMs: Date.now() - startedAt,
       failures: failureEvents,
-      lastReason: lastError?.message || "Unknown error",
+      lastReason: redactSensitiveText(lastError?.message || "Unknown error", customApiKey),
     })
   );
   const userMessage = buildUserFacingSummaryError(failureEvents, Boolean(customApiKey));
@@ -300,7 +366,7 @@ async function summarizeDocument(text, fileName, summaryType, requestId, languag
   error.details = {
     userMessage,
     providerFailures: failureEvents,
-    providerReason: lastError?.message || "Unknown error",
+    providerReason: redactSensitiveText(lastError?.message || "Unknown error", customApiKey),
   };
   throw error;
 }

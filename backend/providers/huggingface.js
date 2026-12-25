@@ -7,9 +7,10 @@ const MAX_RETRIES = 5;
 const RETRY_DELAY_MS = 5000;
 const REQUEST_TIMEOUT_MS = 45000;
 const { normalizeSummaryOutput } = require("../utils/summaryText");
+const { redactSensitiveText, safeBodyPreview } = require("../utils/redact");
 
-function createProviderError(status, message, code) {
-  const error = new Error(message);
+function createProviderError(status, message, code, extraSecrets = []) {
+  const error = new Error(redactSensitiveText(message, extraSecrets));
   error.status = status;
   error.code = code;
   error.provider = PROVIDER_NAME;
@@ -58,15 +59,17 @@ function resolveGenerationLengths(summaryType) {
 }
 
 async function summarize({ prompt, requestId, summaryType = "short" }) {
+  const startedAt = Date.now();
   const apiKey = process.env.HUGGINGFACE_API_KEY;
 
   if (!apiKey || apiKey === "your_key_here") {
-    throw createProviderError(500, "Hugging Face API key is missing.", "missing_api_key");
+    throw createProviderError(500, "Hugging Face API key is missing.", "missing_api_key", apiKey);
   }
 
   let lastError = null;
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt += 1) {
+    const attemptStartedAt = Date.now();
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       controller.abort();
@@ -113,7 +116,8 @@ async function summarize({ prompt, requestId, summaryType = "short" }) {
           attempt,
           status: response.status,
           ok: response.ok,
-          bodyPreview: JSON.stringify(responseBody || {}).slice(0, 600),
+          attemptDurationMs: Date.now() - attemptStartedAt,
+          bodyPreview: safeBodyPreview(responseBody, apiKey, 600),
         })
       );
       const summary = extractSummary(responseBody);
@@ -123,32 +127,35 @@ async function summarize({ prompt, requestId, summaryType = "short" }) {
       }
 
       if (isModelLoading(responseBody)) {
-        lastError = createProviderError(503, getResponseErrorMessage(responseBody), "model_loading");
+        lastError = createProviderError(503, getResponseErrorMessage(responseBody), "model_loading", apiKey);
       } else if (getResponseErrorMessage(responseBody)) {
-        lastError = createProviderError(502, getResponseErrorMessage(responseBody), "api_error");
+        lastError = createProviderError(502, getResponseErrorMessage(responseBody), "api_error", apiKey);
       } else if (!response.ok) {
         lastError = createProviderError(
           response.status,
           `Hugging Face API request failed with status ${response.status}.`,
-          "api_error"
+          "api_error",
+          apiKey
         );
       } else {
         lastError = createProviderError(
           502,
           "Hugging Face returned an empty or invalid summary response.",
-          "invalid_response"
+          "invalid_response",
+          apiKey
         );
       }
     } catch (error) {
       if (error.name === "AbortError") {
-        lastError = createProviderError(504, "Hugging Face request timed out.", "timeout");
+        lastError = createProviderError(504, "Hugging Face request timed out.", "timeout", apiKey);
       } else if (error.provider === PROVIDER_NAME) {
         lastError = error;
       } else {
         lastError = createProviderError(
           502,
           error.message || "Hugging Face request failed.",
-          "network_error"
+          "network_error",
+          apiKey
         );
       }
     } finally {
@@ -163,13 +170,24 @@ async function summarize({ prompt, requestId, summaryType = "short" }) {
           provider: PROVIDER_NAME,
           attempt,
           maxRetries: MAX_RETRIES,
-          reason: lastError.message,
+          reason: redactSensitiveText(lastError.message, apiKey),
           code: lastError.code || null,
         })
       );
       await sleep(RETRY_DELAY_MS);
     }
   }
+
+  console.warn(
+    JSON.stringify({
+      requestId,
+      event: "provider_timing",
+      provider: PROVIDER_NAME,
+      durationMs: Date.now() - startedAt,
+      ok: false,
+      attempts: MAX_RETRIES,
+    })
+  );
 
   throw lastError || createProviderError(502, "Hugging Face request failed.", "unknown_error");
 }

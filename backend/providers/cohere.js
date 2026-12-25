@@ -3,9 +3,10 @@ const COHERE_API_URL = "https://api.cohere.com/v2/chat";
 const COHERE_MODEL = "command-a-03-2025";
 const REQUEST_TIMEOUT_MS = 45000;
 const { normalizeSummaryOutput } = require("../utils/summaryText");
+const { redactSensitiveText, safeBodyPreview } = require("../utils/redact");
 
-function createProviderError(status, message, code) {
-  const error = new Error(message);
+function createProviderError(status, message, code, extraSecrets = []) {
+  const error = new Error(redactSensitiveText(message, extraSecrets));
   error.status = status;
   error.code = code;
   error.provider = PROVIDER_NAME;
@@ -41,7 +42,16 @@ function resolveMaxTokens(summaryType) {
   }
 }
 
+// Conservative budget below command-a-03-2025's 256,000-token context window.
+function getTokenBudget() {
+  return {
+    maxInputTokens: 240000,
+    totalTokens: 256000,
+  };
+}
+
 async function summarize({ prompt, requestId, summaryType = "short" }) {
+  const startedAt = Date.now();
   const apiKey = process.env.COHERE_API_KEY;
 
   if (!apiKey || apiKey === "your_key_here") {
@@ -96,7 +106,8 @@ async function summarize({ prompt, requestId, summaryType = "short" }) {
         provider: PROVIDER_NAME,
         status: response.status,
         ok: response.ok,
-        bodyPreview: JSON.stringify(responseBody || {}).slice(0, 600),
+        durationMs: Date.now() - startedAt,
+        bodyPreview: safeBodyPreview(responseBody, apiKey, 600),
       })
     );
 
@@ -119,7 +130,17 @@ async function summarize({ prompt, requestId, summaryType = "short" }) {
         errorCode = "provider_unavailable";
       }
 
-      throw createProviderError(response.status, apiMessage, errorCode);
+      throw createProviderError(response.status, apiMessage, errorCode, apiKey);
+    }
+
+    const finishReason = responseBody?.finish_reason || null;
+    if (finishReason === "MAX_TOKENS") {
+      throw createProviderError(
+        502,
+        "The summary hit the output token limit before it was complete. Try a shorter summary style or split the document.",
+        "output_truncated",
+        apiKey
+      );
     }
 
     const summary = extractCohereSummary(responseBody);
@@ -128,21 +149,22 @@ async function summarize({ prompt, requestId, summaryType = "short" }) {
       throw createProviderError(
         502,
         "Cohere returned an empty or invalid summary response.",
-        "invalid_response"
+        "invalid_response",
+        apiKey
       );
     }
 
     return summary;
   } catch (error) {
     if (error.name === "AbortError") {
-      throw createProviderError(504, "Cohere request timed out.", "timeout");
+      throw createProviderError(504, "Cohere request timed out.", "timeout", apiKey);
     }
 
     if (error.provider === PROVIDER_NAME) {
       throw error;
     }
 
-    throw createProviderError(502, error.message || "Cohere request failed.", "network_error");
+    throw createProviderError(502, error.message || "Cohere request failed.", "network_error", apiKey);
   } finally {
     clearTimeout(timeoutId);
   }
@@ -151,4 +173,6 @@ async function summarize({ prompt, requestId, summaryType = "short" }) {
 module.exports = {
   name: PROVIDER_NAME,
   summarize,
+  getMaxOutputTokens: resolveMaxTokens,
+  getTokenBudget,
 };
